@@ -58,7 +58,11 @@ class AirSimEnv(gym.Env):
                  collision_penalty=-300.0,
                  goal_reward=800.0,
                  startup_grace_seconds=1.6,
-                 debug_verbose=False):
+                 debug_verbose=False,
+                 # termination flags
+                 terminate_on_goal=True,
+                 terminate_on_max_steps=True,
+                 terminate_on_oob=True):
         super().__init__()
 
         # AirSim client
@@ -194,6 +198,11 @@ class AirSimEnv(gym.Env):
 
         # random seed
         self._seed = None
+
+        # termination behavior flags
+        self.terminate_on_goal = bool(terminate_on_goal)
+        self.terminate_on_max_steps = bool(terminate_on_max_steps)
+        self.terminate_on_oob = bool(terminate_on_oob)
 
         # Initialize curriculum to stage 0 if unset
         if self.curriculum_stage < 0:
@@ -1000,46 +1009,54 @@ class AirSimEnv(gym.Env):
 
         # goal reached
         if pos.y_val >= self.goal_y:
-            info['termination_reason'] = 'goal_reached'
-            reward += self.goal_reward
-            done = True
-            info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
-            info['max_y_distance'] = self.max_y_pos_episode
-            info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
-            info['override_count'] = self.override_count
-            info['vertical_override_count'] = self.vertical_override_count
-            info['lateral_override_count'] = self.lateral_override_count
-            info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
-            return reward, True, info
+            if self.terminate_on_goal:
+                info['termination_reason'] = 'goal_reached'
+                reward += self.goal_reward
+                done = True
+                info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
+                info['max_y_distance'] = self.max_y_pos_episode
+                info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
+                info['override_count'] = self.override_count
+                info['vertical_override_count'] = self.vertical_override_count
+                info['lateral_override_count'] = self.lateral_override_count
+                info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
+                return reward, True, info
+            else:
+                # Mark goal reached once per episode via info flag; keep flying
+                info['goal_reached'] = True
+                # Optionally give a smaller bonus to avoid runaway reward
+                reward += self.goal_reward * 0.25
 
         # out of bounds (tunnel boundaries - allow reasonable flight envelope)
         if abs(pos.x_val) > self.tunnel_half_width_x or pos.z_val > 1.0 or pos.z_val < -4.0:
             if self._debug_verbose:
                 print(f"[OUT_OF_BOUNDS] pos.x={pos.x_val:.3f} (limit=±{self.tunnel_half_width_x:.3f}), pos.z={pos.z_val:.3f} (limits: 1.0 to -4.0)")
-            info['termination_reason'] = 'out_of_bounds'
             reward += -80.0
-            done = True
-            info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
-            info['max_y_distance'] = self.max_y_pos_episode
-            info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
-            info['override_count'] = self.override_count
-            info['vertical_override_count'] = self.vertical_override_count
-            info['lateral_override_count'] = self.lateral_override_count
-            info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
-            return reward, True, info
+            if self.terminate_on_oob:
+                info['termination_reason'] = 'out_of_bounds'
+                done = True
+                info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
+                info['max_y_distance'] = self.max_y_pos_episode
+                info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
+                info['override_count'] = self.override_count
+                info['vertical_override_count'] = self.vertical_override_count
+                info['lateral_override_count'] = self.lateral_override_count
+                info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
+                return reward, True, info
 
         # max steps
         if self.episode_step_count >= self.max_steps:
-            info['termination_reason'] = 'max_steps_reached'
-            done = True
-            info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
-            info['max_y_distance'] = self.max_y_pos_episode
-            info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
-            info['override_count'] = self.override_count
-            info['vertical_override_count'] = self.vertical_override_count
-            info['lateral_override_count'] = self.lateral_override_count
-            info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
-            return reward, True, info
+            if self.terminate_on_max_steps:
+                info['termination_reason'] = 'max_steps_reached'
+                done = True
+                info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
+                info['max_y_distance'] = self.max_y_pos_episode
+                info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))
+                info['override_count'] = self.override_count
+                info['vertical_override_count'] = self.vertical_override_count
+                info['lateral_override_count'] = self.lateral_override_count
+                info['min_clear_above'] = None if not np.isfinite(self.min_clear_above) else float(self.min_clear_above)
+                return reward, True, info
 
         info['max_y_distance'] = self.max_y_pos_episode
         info['checkpoints_reached'] = sorted(list(self._reached_checkpoints))

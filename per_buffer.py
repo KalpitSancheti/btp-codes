@@ -9,6 +9,7 @@ import torch
 from typing import Dict, List, Tuple, Union
 from stable_baselines3.common.buffers import ReplayBuffer
 from stable_baselines3.common.vec_env import VecNormalize
+from stable_baselines3.common.type_aliases import ReplayBufferSamples
 import random
 
 
@@ -192,28 +193,31 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         weights = weights / weights.max()  # Normalize weights
         
         # Convert experiences to batch format
-        batch_obs = np.array([exp['obs'] for exp in experiences])
-        batch_next_obs = np.array([exp['next_obs'] for exp in experiences])
-        batch_actions = np.array([exp['action'] for exp in experiences])
-        batch_rewards = np.array([exp['reward'] for exp in experiences])
-        batch_dones = np.array([exp['done'] for exp in experiences])
+        # We are using DummyVecEnv with n_envs = 1, so index [0] to remove env dimension
+        batch_obs = np.array([exp['obs'][0] for exp in experiences])
+        batch_next_obs = np.array([exp['next_obs'][0] for exp in experiences])
+        batch_actions = np.array([exp['action'][0] for exp in experiences])
+        batch_rewards = np.array([exp['reward'][0] for exp in experiences])
+        batch_dones = np.array([exp['done'][0] for exp in experiences])
         
         # Convert to torch tensors
         batch_obs = torch.as_tensor(batch_obs, device=self.device).float()
         batch_next_obs = torch.as_tensor(batch_next_obs, device=self.device).float()
         batch_actions = torch.as_tensor(batch_actions, device=self.device).float()
-        batch_rewards = torch.as_tensor(batch_rewards, device=self.device).float()
-        batch_dones = torch.as_tensor(batch_dones, device=self.device).float()
-        batch_weights = torch.as_tensor(weights, device=self.device).float()
+        # ReplayBufferSamples expects rewards and dones as column vectors
+        batch_rewards = torch.as_tensor(batch_rewards, device=self.device).float().view(-1, 1)
+        batch_dones = torch.as_tensor(batch_dones, device=self.device).float().view(-1, 1)
+        # weights and indices are kept for potential future use (priority updates),
+        # but Stable-Baselines3's SAC does not consume them directly.
+        _ = torch.as_tensor(weights, device=self.device).float()
         
-        return (
-            batch_obs,
-            batch_actions,
-            batch_next_obs,
-            batch_dones,
-            batch_rewards,
-            batch_weights,
-            indices
+        return ReplayBufferSamples(
+            observations=batch_obs,
+            actions=batch_actions,
+            next_observations=batch_next_obs,
+            dones=batch_dones,
+            rewards=batch_rewards,
+            discounts=None,
         )
 
     def update_priorities(self, indices: List[int], priorities: np.ndarray):
