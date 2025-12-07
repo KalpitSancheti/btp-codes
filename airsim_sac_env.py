@@ -37,7 +37,7 @@ class AirSimEnv(gym.Env):
                  desired_z=-1.5,
                  operational_z_offset=-0.3,
                  checkpoints=None,
-                 checkpoint_bonus=80.0,
+                 checkpoint_bonus=300.0,
                  reactive_safe_dist=2.5,
                  reactive_ttc_thresh=0.6,
                  window_safe_dist=1.5,
@@ -98,10 +98,10 @@ class AirSimEnv(gym.Env):
         self.tunnel_half_width_x = float(tunnel_width_x) / 2.0
         self.tunnel_half_height = float(tunnel_height) / 2.0
 
-        # --- DESIRED Z defaults ---
-        # Use a slightly higher cruise (more negative) so window descent (less negative) is meaningful
+        # --- DESIRED Z defaults - ALIGNED for consistency ---
+        # Use moderate cruise altitude that aligns better with window requirements
         if desired_z == -1.5:
-            self.desired_z = -2.0
+            self.desired_z = -1.8  # CHANGED from -2.0 to -1.8 (less extreme)
         else:
             self.desired_z = float(desired_z)
 
@@ -109,11 +109,11 @@ class AirSimEnv(gym.Env):
         self.operational_z = self.desired_z + self.operational_z_offset
 
         # Window-specific altitude control (LESS negative => closer to ground)
-        self.window_desired_z = -0.6
-        self.window_center_z = -0.6
+        self.window_desired_z = -1.5  # CHANGED from -1.25 to -1.5 (closer to cruise)
+        self.window_center_z = -1.5
 
-        # Window exploration parameters
-        self.window_exploration_epsilon = 0.9
+        # Window exploration parameters - REDUCED for learning (was 0.9 = 90% random!)
+        self.window_exploration_epsilon = 0.15  # Only 15% random exploration
         self.window_exploration_decay = 0.9995
         self.exploration_episode_count = 0
         self.operational_z_tolerance = 0.20
@@ -242,13 +242,13 @@ class AirSimEnv(gym.Env):
 
             # Collision type logic based on tunnel geometry and collision position
 
-            # 1. Roof collision: collision point significantly above drone
-            if dz > 0.5:  # Collision point is 0.5m+ above drone
-                return 'roof'
-
-            # 2. Floor collision: collision point significantly below drone
-            elif dz < -0.8:  # Collision point is 0.8m+ below drone
+            # 1. Floor collision: collision point significantly below drone (positive dz)
+            if dz > 0.5:  # Collision point is 0.5m+ below drone (towards ground z=0)
                 return 'floor'
+
+            # 2. Roof collision: collision point significantly above drone (negative dz)
+            elif dz < -0.5:  # Collision point is 0.5m+ above drone (towards roof z=-2.5)
+                return 'roof'
 
             # 3. Wall collision: large lateral displacement
             elif dx > 1.5:  # Collision point is 1.5m+ away laterally
@@ -269,9 +269,9 @@ class AirSimEnv(gym.Env):
                 pass
 
             # 6. Fallback: use original simple logic but with better thresholds
-            if dz > 0.2:  # More conservative roof detection
+            if dz < -0.2:  # More conservative roof detection (negative z diff)
                 return 'roof'
-            elif dz < -0.3:  # Floor detection
+            elif dz > 0.3:  # Floor detection (positive z diff)
                 return 'floor'
             else:
                 return 'wall'  # Default to wall for side collisions
@@ -288,9 +288,13 @@ class AirSimEnv(gym.Env):
         This increments the per-stage episode counter and moves forward when success ratio
         exceeds thresholds.
         """
-        # Define curriculum stages
-        stages = [  # Stage 0
-            {"goal_y": 45.0, "success_threshold": 0.20, "min_episodes": 80},  # Stage 1
+        # Define curriculum stages - RESEARCH-BASED Progressive learning
+        # Start easier (10m), more episodes per stage, higher success thresholds
+        stages = [
+            {"goal_y": 10.0, "success_threshold": 0.40, "min_episodes": 100},  # Stage 0: Flight basics
+            {"goal_y": 20.0, "success_threshold": 0.35, "min_episodes": 150},  # Stage 1: Approach window
+            {"goal_y": 30.0, "success_threshold": 0.30, "min_episodes": 200},  # Stage 2: Pass window
+            {"goal_y": 45.0, "success_threshold": 0.25, "min_episodes": 150},  # Stage 3: Extended flight
         ]
 
         # Ensure stage index valid
@@ -485,6 +489,52 @@ class AirSimEnv(gym.Env):
                 print(f"[WINDOW_EXPLORE_ERROR] {e}")
             return None
 
+    def _window_centering_override(self, action, pos, vel):
+        """
+        Force centering when approaching the window using a PD controller.
+        """
+        try:
+            y_pos = float(pos.y_val)
+            x_pos = float(pos.x_val)
+            vx = float(vel.x_val)
+            
+            # REDUCED: Only activate very close to window (23-26m) to allow learning
+            if not (23.0 <= y_pos <= 26.0):
+                return None
+
+            # PD Controller Gains
+            Kp = 2.0  # Proportional gain (push back to center)
+            Kd = 0.5  # Derivative gain (dampen lateral velocity)
+
+            # INCREASED threshold: Only center when significantly off-center (allow exploration)
+            centering_threshold = 1.5  # Was 0.2 - now agent has much more freedom
+
+            if abs(x_pos) > centering_threshold:
+                # Calculate PD correction
+                # Target x = 0, Target vx = 0
+                # Error = 0 - x_pos
+                # Error_dot = 0 - vx
+                
+                correction = (Kp * (-x_pos)) + (Kd * (-vx))
+                
+                # Clip correction to valid action range [-1, 1]
+                correction = np.clip(correction, -1.0, 1.0)
+                
+                new_action = action.copy()
+                new_action[1] = correction  # Override lateral action
+                
+                # Always print centering action for verification
+                print(f"[CENTERING_PD] y:{y_pos:.1f} x:{x_pos:.2f} vx:{vx:.2f} -> correction:{correction:.2f}")
+                
+                return new_action
+                
+            return None
+
+        except Exception as e:
+            if self._debug_verbose:
+                print(f"[CENTERING_ERROR] {e}")
+            return None
+
     def _emergency_altitude_fix(self, pos):
         """
         Emergency altitude correction when drone hits window frame repeatedly
@@ -667,12 +717,12 @@ class AirSimEnv(gym.Env):
                 highest_z = pt_world_z
             if pt_world_z < lowest_z:
                 lowest_z = pt_world_z
-            if pt_world_z > drone_z:
-                d_above = pt_world_z - drone_z
+            if pt_world_z < drone_z:
+                d_above = drone_z - pt_world_z
                 if d_above < clearance_above:
                     clearance_above = d_above
-            elif pt_world_z < drone_z:
-                d_below = drone_z - pt_world_z
+            elif pt_world_z > drone_z:
+                d_below = pt_world_z - drone_z
                 if d_below < clearance_below:
                     clearance_below = d_below
 
@@ -884,97 +934,60 @@ class AirSimEnv(gym.Env):
 
     # ---------- reward and termination ----------
     def _compute_reward_and_done(self):
+        """RADICALLY SIMPLIFIED REWARD - Focus on basics: forward progress + altitude safety + survival"""
         state = self.client.getMultirotorState(vehicle_name=self.vehicle_name)
         pos = state.kinematics_estimated.position
+        vel = state.kinematics_estimated.linear_velocity
         info = {}
 
         self.max_y_pos_episode = max(self.max_y_pos_episode, pos.y_val)
         info['max_y_distance'] = self.max_y_pos_episode
 
+        # Track progress
         progress = pos.y_val - self.last_y_pos
         prev_last_y = self.last_y_pos
         self.last_y_pos = pos.y_val
 
-        prev_dist = getattr(self, 'prev_dist_to_goal', max(0.0, self.goal_y - prev_last_y))
-        cur_dist = max(0.0, self.goal_y - pos.y_val)
-        self.prev_dist_to_goal = cur_dist
-        shaping = self.reward_shaping_scale * (prev_dist - cur_dist)
-
-        forward_reward = self.reward_forward_scale * progress
-
-        # Enhanced center reward with stability bonus
-        x_norm = abs(pos.x_val) / max(1e-6, self.tunnel_half_width_x)
-        center_reward = self.center_reward_scale * (1.0 - min(1.0, x_norm))
-        center_penalty = self.center_penalty_scale * (x_norm ** 2)
-
-        # Velocity alignment reward (encourage forward velocity, discourage lateral drift)
-        vel = state.kinematics_estimated.linear_velocity
-        forward_vel_norm = vel.y_val / max(1e-6, self.max_speed)
-        lateral_vel_norm = abs(vel.x_val) / max(1e-6, self.max_lat_speed)
-        velocity_alignment_reward = 2.0 * max(0, forward_vel_norm) - 1.0 * lateral_vel_norm
-
-        # Stability reward (penalize excessive action changes)
-        action_change_penalty = 0.0
-        if self.episode_step_count > 1:  # Only after first step
-            action_diff = np.linalg.norm(self._prev_action - self._prev_prev_action)
-            action_change_penalty = -1.0 * action_diff
-
-        # Smooth progress reward (reward consistent forward movement)
-        smooth_progress_reward = 0.0
-        if len(self._progress_history) >= 3:
-            recent_progress = list(self._progress_history)[-3:]
-            if all(p > 0 for p in recent_progress):  # Consistent forward progress
-                smooth_progress_reward = 3.0 * np.mean(recent_progress)
-
-        # asymmetric altitude penalty (much stronger when above op_z)
-        op_z = self._get_operational_z()
-        # If pos.z_val < op_z => agent is higher than operational (more negative), punish strongly
-        if pos.z_val < op_z:
-            altitude_penalty = -15.0 * (op_z - pos.z_val)
+        # ========== SIMPLIFIED REWARD COMPONENTS ==========
+        
+        # 1. FORWARD PROGRESS - Main driver (scaled up significantly)
+        forward_reward = 25.0 * max(0, progress)  # Only reward forward movement
+        
+        # 2. ALTITUDE SAFETY ZONE - Strong reward for staying in safe band
+        # Safe zone: -2.2 to -1.2 (1m band centered around -1.7)
+        target_z = -1.7
+        safe_band = 0.5
+        z_error = abs(pos.z_val - target_z)
+        
+        if z_error < safe_band:
+            # In safe zone - strong positive reward
+            altitude_reward = 15.0 * (1.0 - z_error / safe_band)
         else:
-            altitude_penalty = -1.0 * (pos.z_val - op_z)
-
-        # obstacle penalty
-        lidar_obs = self._get_observation()[:self.num_lidar_bins]
-        min_lidar = np.min(lidar_obs) * self.max_lidar_range
-        obstacle_penalty = 0.0
-        if min_lidar < self.safe_dist:
-            obstacle_penalty = self.obstacle_penalty_scale * (self.safe_dist - min_lidar)
-
-        # ceiling penalty from forward clearance
-        clear_above, clear_below, _, _ = self._compute_vertical_clearance(forward_dist=6.0, forward_angle_deg=30.0)
-        ceiling_penalty = 0.0
-        if np.isfinite(clear_above) and clear_above < self.ceiling_warn_thresh:
-            ceiling_penalty = -10.0 * (self.ceiling_warn_thresh - clear_above)
-
-        # alive + step penalty
-        alive = self.alive_bonus
-        time_pen = self.time_penalty
-
-        base_reward = (forward_reward + shaping + center_reward + center_penalty + altitude_penalty +
-                      obstacle_penalty + alive + time_pen + ceiling_penalty + velocity_alignment_reward +
-                      action_change_penalty + smooth_progress_reward)
-
-        # checkpoints
+            # Outside safe zone - strong penalty
+            altitude_reward = -10.0 * (z_error - safe_band)
+        
+        # Extra penalty for extreme altitudes (near floor/ceiling)
+        if pos.z_val > -1.0:  # Too close to floor
+            altitude_reward -= 20.0 * (pos.z_val + 1.0)
+        elif pos.z_val < -2.4:  # Too close to ceiling
+            altitude_reward -= 20.0 * (-2.4 - pos.z_val)
+        
+        # 3. ALIVE BONUS - Massively increased to encourage survival
+        alive_bonus = 1.0  # Was 0.06 - now 1.0 per step!
+        
+        # 4. CHECKPOINTS - Big milestones
         cp_bonus = 0.0
         newly_reached = []
         bonus, newly_reached = self._check_and_award_checkpoints(prev_last_y, pos.y_val)
         cp_bonus += bonus
         if newly_reached:
             info['new_checkpoints'] = newly_reached
-
-        # Window navigation reward (critical for passing y=25m window)
-        window_reward = self._compute_window_navigation_reward(pos)
-
-        # upward movement penalty (strongly discourage climbing)
-        z_penalty = 0.0
-        if self._last_z is not None:
-            z_delta = pos.z_val - self._last_z
-            if z_delta > 0.0:
-                z_penalty = - self.upward_penalty_coeff * z_delta * 3.0  # Triple the penalty for upward movement
-        self._last_z = pos.z_val
-
-        reward = base_reward + cp_bonus + z_penalty + window_reward
+        
+        # 5. LATERAL CENTERING - Simple soft preference
+        center_bonus = 2.0 * (1.0 - min(1.0, abs(pos.x_val) / 2.5))
+        
+        # Total reward - SIMPLE AND CLEAR
+        reward = forward_reward + altitude_reward + alive_bonus + cp_bonus + center_bonus
 
         # collision detection & bookkeeping
         col = self.client.simGetCollisionInfo()
@@ -996,6 +1009,11 @@ class AirSimEnv(gym.Env):
                       f"Collision pos: ({col.position.x_val:.2f}, {col.position.y_val:.2f}, {col.position.z_val:.2f})")
             info['termination_reason'] = 'collision'
             info['collision_type'] = collision_type
+            info['collision_x'] = col.position.x_val
+            info['collision_z'] = col.position.z_val
+            info['drone_x'] = pos.x_val
+            info['drone_y'] = pos.y_val
+            info['drone_z'] = pos.z_val
             reward += self.collision_penalty
             done = True
             info['episode'] = {'r': self.episode_reward + reward, 'l': self.episode_step_count}
@@ -1176,51 +1194,16 @@ class AirSimEnv(gym.Env):
             except Exception:
                 emergency_handled = False
 
-            # Initialize override variables
-            window_exploration_override = None
-
+            # ========== OVERRIDES DISABLED FOR LEARNING ==========
+            # Research shows: overrides prevent learning. Agent must learn control itself.
+            # ONLY emergency altitude safety remains active (prevents simulator crashes)
+            
             if emergency_handled:
-                # Skip other overrides, let emergency altitude fix handle it
-                used_action = a  # Keep original action but altitude is being fixed
+                # Emergency altitude fix was applied
+                used_action = a
             else:
-                # PRIORITY 1: Window exploration (force exploration near window)
-                try:
-                    window_exploration_override = self._window_exploration_override(a, pos)
-                except Exception:
-                    window_exploration_override = None
-
-                if window_exploration_override is not None:
-                    used_action = window_exploration_override
-                else:
-                    # PRIORITY 2: Brute force navigation
-                    brute_force_override = None
-                    try:
-                        brute_force_override = self._brute_force_navigate(a, pos)
-                    except Exception:
-                        brute_force_override = None
-
-                    if brute_force_override is not None:
-                        used_action = brute_force_override
-                    else:
-                        # PRIORITY 3: Lateral override (virtual guardrails)
-                        lateral_override = None
-                        try:
-                            lateral_override = self._lateral_override(a, pos)
-                        except Exception:
-                            lateral_override = None
-
-                        # Apply lateral override if needed
-                        if lateral_override is not None:
-                            a = lateral_override
-
-                        # PRIORITY 4: Horizontal obstacle override
-                        horizontal_override = None
-                        try:
-                            horizontal_override = self._horizontal_override(a)
-                        except Exception:
-                            horizontal_override = None
-
-                        used_action = horizontal_override if (horizontal_override is not None) else a
+                # NO OTHER OVERRIDES - agent has full control
+                used_action = a
             a_clipped = np.clip(used_action, self.action_space.low, self.action_space.high)
 
             # Store previous action for enhanced observations
@@ -1280,8 +1263,8 @@ class AirSimEnv(gym.Env):
             return obs, reward, terminated, truncated, info
 
         except Exception as e:
-            if self._debug_verbose:
-                print(f"[STEP_ERROR] {e}")
+            # Always print step errors to diagnose issues
+            print(f"[STEP_ERROR] {e}")
             # Return a safe observation if something went wrong
             try:
                 obs = self._get_observation()
